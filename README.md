@@ -6,6 +6,12 @@
 - **화면 감시**: 미니맵 같은 영역을 주기적으로 캡처해서 다른 유저 점의 색을 찾습니다.
 - **감지 시 대응**: 메인 루틴을 즉시 멈추고 채널 이동 루틴을 실행합니다. 이동한 채널에서도 계속 감지되면 정지하고, 옵션으로 종료 루틴을 실행할 수 있습니다.
 
+| 라이트 | 다크 |
+|---|---|
+| ![](docs/screenshot-light.png) | ![](docs/screenshot-dark.png) |
+
+Windows가 다크 모드면 매크로도 자동으로 다크 테마로 뜹니다.
+
 ## 설치 / 실행
 
 ```bat
@@ -59,6 +65,7 @@ F7~F12는 녹화에 기록되지 않습니다.
 main.py                 진입점 (DPI 설정, 타이머 정밀도 설정)
 spirit_macro/
   gui.py                PyQt5 화면, 단축키
+  style.py              One UI 테마 (라이트/다크, 토글 스위치, 카드)
   runner.py             실행 흐름 (타이머, 감지 대응)
   recorder.py           pynput 녹화
   player.py             pydirectinput 재생
