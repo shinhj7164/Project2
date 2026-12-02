@@ -1,6 +1,7 @@
 """PyQt5 GUI (One UI 스타일).
 
 단축키 (게임 창이 앞에 있어도 동작)
+  F6  템플릿 이미지 캡처 (좌상단에서 한 번, 우하단에서 한 번)
   F7  감시 영역 지정 (좌상단에서 한 번, 우하단에서 한 번)
   F8  커서 위치 색을 감시 색으로 지정
   F9  선택한 루틴 녹화 시작/정지
@@ -9,12 +10,13 @@
 """
 from __future__ import annotations
 
+import glob
 import os
 import time
 
 from pynput import keyboard
-from PyQt5.QtCore import QObject, Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QColor, QImage, QPixmap
+from PyQt5.QtCore import QObject, Qt, QTimer, QUrl, pyqtSignal
+from PyQt5.QtGui import QColor, QDesktopServices, QImage, QPixmap
 from PyQt5.QtWidgets import (
     QButtonGroup, QColorDialog, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
     QMessageBox, QPlainTextEdit, QPushButton, QRadioButton, QScrollArea, QVBoxLayout, QWidget,
@@ -27,10 +29,17 @@ from .keys import HOTKEYS, key_to_name
 from .recorder import Recorder
 from .routine import Routine
 from .runner import REASONS, Runner
-from .style import Card, Switch, chip_style, hbox, number, section
-from .watcher import count_matching, grab_region, pixel_at
+from .detector import Detector, draw_boxes, imwrite_rgb, scan_templates
+from .style import Card, Segmented, Switch, chip_style, hbox, number, section
+from .watcher import effective_region, grab_region, grab_screen_rect, pixel_at
 
 SLOTS = [("main_routine", "메인 루틴"), ("channel_routine", "채널 이동"), ("exit_routine", "종료 루틴")]
+WATCH_MODES = [("color", "색"), ("template", "템플릿"), ("both", "둘 다")]
+
+
+def rgb_pixmap(img) -> QPixmap:
+    h, w, _ = img.shape
+    return QPixmap.fromImage(QImage(img.tobytes(), w, h, 3 * w, QImage.Format_RGB888))
 
 
 class Bridge(QObject):
@@ -55,6 +64,7 @@ class MainWindow(QMainWindow):
         self.recorder = Recorder(self.gw)
         self.runner: Runner | None = None
         self.region_first: tuple[int, int] | None = None
+        self.template_first: tuple[int, int] | None = None
         self.slot_paths = {key: getattr(self.cfg, key) for key, _ in SLOTS}
 
         self.bridge = Bridge()
@@ -93,19 +103,28 @@ class MainWindow(QMainWindow):
         lay.setContentsMargins(16, 4, 16, 20)
         lay.setSpacing(8)
 
-        for title, card in (
-            ("게임 창", self._card_window()),
-            ("루틴", self._card_routines()),
-            ("자동 종료 타이머", self._card_timer()),
-            ("다른 유저 감지", self._card_watch()),
-            ("감지 시 대응", self._card_evade()),
-            ("재생", self._card_play()),
-            ("기록", self._card_log()),
+        self.sections: dict[str, tuple[QWidget, QWidget, QWidget]] = {}
+        for key, title, card in (
+            ("window", "게임 창", self._card_window()),
+            ("routine", "루틴", self._card_routines()),
+            ("timer", "자동 종료 타이머", self._card_timer()),
+            ("watch", "다른 유저 감지", self._card_watch()),
+            ("color", "색 감지", self._card_color()),
+            ("template", "템플릿 매칭", self._card_template()),
+            ("evade", "감지 시 대응", self._card_evade()),
+            ("play", "재생", self._card_play()),
+            ("log", "기록", self._card_log()),
         ):
-            lay.addSpacing(10)
-            lay.addWidget(section(title))
+            gap = QWidget()
+            gap.setFixedHeight(10)
+            label = section(title)
+            lay.addWidget(gap)
+            lay.addWidget(label)
             lay.addWidget(card)
+            self.sections[key] = (gap, label, card)
         lay.addStretch(1)
+        self._on_mode_changed(self.mode_seg.value())
+        self._refresh_templates()
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -218,25 +237,17 @@ class MainWindow(QMainWindow):
     def _card_watch(self) -> Card:
         c = Card()
         self.watch_chk = Switch(self.cfg.watch_enabled)
-        c.add_row("사용", self.watch_chk, "미니맵에서 다른 유저 점 색을 찾습니다")
+        c.add_row("사용", self.watch_chk, "주기적으로 화면을 캡처해 다른 유저를 찾습니다")
+
+        self.mode_seg = Segmented(WATCH_MODES, self.cfg.watch_mode, self._on_mode_changed)
+        self.mode_row = c.add_row("감지 방식", self.mode_seg)
 
         rx, ry, rw, rh = self.cfg.watch_region
         self.reg_x, self.reg_y = number(-5000, 10000, rx, width=58), number(-5000, 10000, ry, width=58)
         self.reg_w, self.reg_h = number(0, 5000, rw, width=58), number(0, 5000, rh, width=58)
-        c.add_row("감시 영역", hbox("x", self.reg_x, "y", self.reg_y), "F7 — 좌상단, 우하단 순서로")
+        self.region_row = c.add_row("감시 영역", hbox("x", self.reg_x, "y", self.reg_y),
+                                    "F7 — 좌상단, 우하단 순서로")
         c.add_row("영역 크기", hbox("w", self.reg_w, "h", self.reg_h))
-
-        self.color_btn = QPushButton()
-        self.color_btn.setFixedSize(32, 32)
-        self.color_btn.setCursor(Qt.PointingHandCursor)
-        self.color_btn.clicked.connect(self.pick_color_dialog)
-        self.color_row = c.add_row("감지 색", self.color_btn, "F8 — 커서 위치 색 가져오기")
-        self._set_color(self.cfg.watch_color)
-
-        self.tol_spin = number(0, 128, self.cfg.watch_tolerance)
-        c.add_row("허용 오차", self.tol_spin, "클수록 비슷한 색까지 감지")
-        self.minpx_spin = number(1, 10000, self.cfg.watch_min_pixels)
-        c.add_row("최소 픽셀 수", self.minpx_spin, "이만큼 일치해야 감지로 판단")
         self.interval_spin = number(0.2, 10, self.cfg.watch_interval, 0.1, 1, " 초")
         c.add_row("캡처 주기", self.interval_spin)
         self.confirm_spin = number(1, 10, self.cfg.watch_confirm_frames, suffix=" 회")
@@ -247,7 +258,7 @@ class MainWindow(QMainWindow):
         h.setContentsMargins(0, 12, 0, 12)
         self.preview = QLabel()
         self.preview.setObjectName("preview")
-        self.preview.setFixedSize(120, 80)
+        self.preview.setFixedSize(150, 100)
         self.preview.setAlignment(Qt.AlignCenter)
         right = QVBoxLayout()
         self.test_label = QLabel("현재 화면으로 감지 결과를 확인합니다")
@@ -263,6 +274,126 @@ class MainWindow(QMainWindow):
         h.addLayout(right, 1)
         c.add(test)
         return c
+
+    def _card_color(self) -> Card:
+        c = Card()
+        self.color_btn = QPushButton()
+        self.color_btn.setFixedSize(32, 32)
+        self.color_btn.setCursor(Qt.PointingHandCursor)
+        self.color_btn.clicked.connect(self.pick_color_dialog)
+        self.color_row = c.add_row("감지 색", self.color_btn, "F8 — 커서 위치 색 가져오기")
+        self._set_color(self.cfg.watch_color)
+        self.tol_spin = number(0, 128, self.cfg.watch_tolerance)
+        c.add_row("허용 오차", self.tol_spin, "클수록 비슷한 색까지 감지")
+        self.minpx_spin = number(1, 10000, self.cfg.watch_min_pixels)
+        c.add_row("최소 픽셀 수", self.minpx_spin, "이만큼 일치해야 감지로 판단")
+        return c
+
+    def _card_template(self) -> Card:
+        c = Card()
+        folder = QPushButton("폴더")
+        folder.setObjectName("link")
+        folder.setCursor(Qt.PointingHandCursor)
+        folder.clicked.connect(self.open_template_dir)
+        clear = QPushButton("비우기")
+        clear.setObjectName("link")
+        clear.setCursor(Qt.PointingHandCursor)
+        clear.clicked.connect(self.clear_templates)
+        self.tpl_row = c.add_row("템플릿 이미지", hbox(folder, clear, spacing=0),
+                                 "F6 — 찾을 대상의 좌상단, 우하단 순서로")
+
+        self.thumb_box = QWidget()
+        self.thumb_lay = QHBoxLayout(self.thumb_box)
+        self.thumb_lay.setContentsMargins(0, 10, 0, 12)
+        self.thumb_lay.setSpacing(8)
+        c.add(self.thumb_box)
+
+        self.tpl_thr_spin = number(0.5, 0.99, self.cfg.template_threshold, 0.01, 2)
+        c.add_row("일치 기준", self.tpl_thr_spin, "높을수록 엄격 (0.80 권장)")
+        self.tpl_min_spin = number(1, 20, self.cfg.template_min_matches, suffix=" 개")
+        c.add_row("최소 매칭 수", self.tpl_min_spin, "내 캐릭터도 잡히면 2로 올리세요")
+        return c
+
+    def _on_mode_changed(self, mode: str):
+        show = {"color": mode in ("color", "both"), "template": mode in ("template", "both")}
+        if hasattr(self, "sections"):
+            for key, visible in show.items():
+                for w in self.sections[key]:
+                    w.setVisible(visible)
+        sub = "F7 — 좌상단, 우하단 순서로"
+        if show["template"]:
+            sub += " · 비워두면 게임 창 전체"
+        self.region_row.set_sub(sub)
+
+    def _template_dir(self) -> str:
+        return self.cfg.template_dir or "templates"
+
+    def _refresh_templates(self):
+        while self.thumb_lay.count():
+            item = self.thumb_lay.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        paths = sorted(glob.glob(os.path.join(self._template_dir(), "*.png")))
+        ok, skipped = scan_templates(self._template_dir())
+        sub = f"{len(ok)}개 사용"
+        if skipped:
+            sub += f" · {len(skipped)}개 제외(단색/너무 작음)"
+        self.tpl_row.set_sub(sub + " · F6 — 찾을 대상의 좌상단, 우하단 순서로")
+        for p in paths[:6]:
+            lb = QLabel()
+            lb.setObjectName("thumb")
+            lb.setFixedSize(52, 52)
+            lb.setAlignment(Qt.AlignCenter)
+            lb.setToolTip(os.path.basename(p))
+            pm = QPixmap(p)
+            if not pm.isNull():
+                lb.setPixmap(pm.scaled(46, 46, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            self.thumb_lay.addWidget(lb)
+        if len(paths) > 6:
+            more = QLabel(f"+{len(paths) - 6}")
+            more.setObjectName("rowSub")
+            self.thumb_lay.addWidget(more)
+        if not paths:
+            empty = QLabel("아직 템플릿이 없습니다")
+            empty.setObjectName("rowSub")
+            self.thumb_lay.addWidget(empty)
+        self.thumb_lay.addStretch(1)
+
+    def open_template_dir(self):
+        d = os.path.abspath(self._template_dir())
+        os.makedirs(d, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(d))
+
+    def clear_templates(self):
+        paths = glob.glob(os.path.join(self._template_dir(), "*.png"))
+        if not paths:
+            return
+        if QMessageBox.question(self, "템플릿 비우기", f"템플릿 {len(paths)}개를 삭제할까요?") \
+                != QMessageBox.Yes:
+            return
+        for p in paths:
+            os.remove(p)
+        self.append_log(f"템플릿 {len(paths)}개 삭제")
+        self._refresh_templates()
+
+    def capture_template_point(self):
+        sx, sy = cursor_pos()
+        if self.template_first is None:
+            self.template_first = (sx, sy)
+            self.append_log("템플릿 좌상단 지정 — 우하단에서 F6 한 번 더")
+            return
+        x0, y0 = self.template_first
+        self.template_first = None
+        img = grab_screen_rect(x0, y0, sx, sy)
+        if img is None:
+            self.append_log("템플릿이 너무 작습니다 (3×3 이상)")
+            return
+        path = os.path.join(self._template_dir(), time.strftime("tpl_%Y%m%d_%H%M%S.png"))
+        if imwrite_rgb(path, img):
+            self.append_log(f"템플릿 저장: {os.path.basename(path)} ({img.shape[1]}×{img.shape[0]})")
+            if os.path.basename(path) in scan_templates(self._template_dir())[1]:
+                self.append_log("[주의] 거의 단색이라 매칭에 쓸 수 없습니다. 단색 점은 색 감지를 쓰세요.")
+        self._refresh_templates()
 
     def _card_evade(self) -> Card:
         c = Card()
@@ -310,6 +441,9 @@ class MainWindow(QMainWindow):
         c.timer_minutes = self.timer_h.value() * 60 + self.timer_m.value()
         c.run_exit_on_timeout = self.timeout_exit_chk.isChecked()
         c.watch_enabled = self.watch_chk.isChecked()
+        c.watch_mode = self.mode_seg.value()
+        c.template_threshold = round(self.tpl_thr_spin.value(), 2)
+        c.template_min_matches = self.tpl_min_spin.value()
         c.watch_region = [self.reg_x.value(), self.reg_y.value(), self.reg_w.value(), self.reg_h.value()]
         c.watch_tolerance = self.tol_spin.value()
         c.watch_min_pixels = self.minpx_spin.value()
@@ -483,17 +617,14 @@ class MainWindow(QMainWindow):
 
     def test_watch(self):
         cfg = self.collect_config()
-        img = grab_region(self.gw, cfg.watch_region)
+        img = grab_region(self.gw, effective_region(self.gw, cfg))
         if img is None:
             self.test_label.setText("영역을 먼저 지정하세요")
             return
-        n = count_matching(img, cfg.watch_color, cfg.watch_tolerance)
-        hit = n >= cfg.watch_min_pixels
-        self.test_label.setText(f"일치 픽셀 {n}개 → {'감지됨' if hit else '감지 안 됨'}")
-        h, w, _ = img.shape
-        qimg = QImage(img.tobytes(), w, h, 3 * w, QImage.Format_RGB888)
-        self.preview.setPixmap(QPixmap.fromImage(qimg).scaled(
-            self.preview.size(), Qt.KeepAspectRatio, Qt.FastTransformation))
+        hit, detail, boxes = Detector(cfg).check(img)
+        self.test_label.setText(f"{'감지됨' if hit else '감지 안 됨'}\n{detail}")
+        self.preview.setPixmap(rgb_pixmap(draw_boxes(img, boxes)).scaled(
+            self.preview.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
     # ============================================================ 단축키
     def _hotkey_press(self, key):  # pynput 스레드
@@ -503,7 +634,9 @@ class MainWindow(QMainWindow):
 
     def on_hotkey(self, name: str):
         try:
-            if name == "f7":
+            if name == "f6":
+                self.capture_template_point()
+            elif name == "f7":
                 self.pick_region_point()
             elif name == "f8":
                 self.pick_color_at_cursor()

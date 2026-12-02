@@ -86,6 +86,14 @@ QPushButton#tonalRec {{
 QPushButton#link {{ background: transparent; color: {t['accent']}; padding: 6px 8px; }}
 QPushButton#link:hover {{ background: {t['accent_soft']}; }}
 
+QFrame#seg {{ background: {t['field']}; border-radius: 18px; }}
+QPushButton#segBtn {{
+    background: transparent; color: {t['sub']}; border-radius: 15px; padding: 0 14px;
+    min-height: 30px; max-height: 30px; font-weight: 600;
+}}
+QPushButton#segBtn:checked {{ background: {t['card']}; color: {t['text']}; }}
+QLabel#thumb {{ background: {t['field']}; border-radius: 8px; }}
+
 QRadioButton {{ spacing: 0; }}
 QRadioButton::indicator {{
     width: 18px; height: 18px; border-radius: 11px; border: 2px solid {t['switch_off']}; background: transparent;
@@ -271,3 +279,36 @@ def hbox(*items, spacing=6) -> QWidget:
         else:
             h.addWidget(it)
     return w
+
+
+class Segmented(QFrame):
+    """One UI 세그먼트 버튼 (여러 개 중 하나 선택)."""
+
+    def __init__(self, options: list[tuple[str, str]], value: str, on_change=None):
+        from PyQt5.QtWidgets import QButtonGroup, QPushButton
+        super().__init__()
+        self.setObjectName("seg")
+        h = QHBoxLayout(self)
+        h.setContentsMargins(3, 3, 3, 3)
+        h.setSpacing(2)
+        self._group = QButtonGroup(self)
+        self._keys = []
+        for i, (key, label) in enumerate(options):
+            b = QPushButton(label)
+            b.setObjectName("segBtn")
+            b.setCheckable(True)
+            b.setCursor(Qt.PointingHandCursor)
+            self._group.addButton(b, i)
+            self._keys.append(key)
+            h.addWidget(b)
+        self.setValue(value)
+        if on_change:
+            self._group.buttonClicked.connect(lambda _: on_change(self.value()))
+
+    def value(self) -> str:
+        i = self._group.checkedId()
+        return self._keys[i] if i >= 0 else self._keys[0]
+
+    def setValue(self, key: str) -> None:
+        i = self._keys.index(key) if key in self._keys else 0
+        self._group.button(i).setChecked(True)

@@ -31,7 +31,7 @@ _VK_OEM = {
 }
 
 # 매크로 제어용 단축키 — 녹화에서 제외
-HOTKEYS = {"f7", "f8", "f9", "f10", "f12"}
+HOTKEYS = {"f6", "f7", "f8", "f9", "f10", "f12"}
 
 
 def key_to_name(key) -> str | None:

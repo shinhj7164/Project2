@@ -29,12 +29,18 @@ class Config:
 
     # 화면 감시 (좌표는 게임 창 클라이언트 영역 기준)
     watch_enabled: bool = False
+    watch_mode: str = "color"  # color | template | both
     watch_region: list = field(default_factory=lambda: [0, 0, 0, 0])  # x, y, w, h
     watch_color: list = field(default_factory=lambda: [255, 0, 0])  # RGB
     watch_tolerance: int = 20
     watch_min_pixels: int = 3
     watch_interval: float = 1.0
     watch_confirm_frames: int = 2
+
+    # 템플릿 매칭
+    template_dir: str = "templates"
+    template_threshold: float = 0.80
+    template_min_matches: int = 1
 
     # 감지 시 대응
     channel_retry: int = 3
