@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+config.json
+routines/*.json
+dist/
+build/
+*.spec
+.venv/
